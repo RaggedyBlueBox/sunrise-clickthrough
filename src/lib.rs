@@ -328,29 +328,71 @@ fn frame_support(center: [f64; 3]) -> Option<([i32; 3], [i32; 3], BlockFace)> {
     Some((marker, container, face_of(normal)?))
 }
 
-fn container_unblocked(host: &dyn ServerHost, level: LevelRef, container: [i32; 3]) -> bool {
-    // The pinned SDK cannot read a cat's sitting pose. Refuse when any cat
-    // overlaps the space above a chest so a sitting cat never gets bypassed.
-    if is_chest_at(host, level, container) {
-        let above = [container[0], container[1] + 1, container[2]];
-        if level.is_redstone_conductor(host, above) != Some(false) {
-            return false;
-        }
-        let min = above.map(f64::from);
-        let max = min.map(|v| v + 1.0);
-        let Some(entities) = level.entities_in(host, min, max) else {
+fn chest_partner_step(kind: &str, facing: &str) -> Option<[i32; 3]> {
+    let [x, _, z] = face_normal(facing)?;
+    match kind {
+        "left" => Some([-z, 0, x]),
+        "right" => Some([z, 0, -x]),
+        _ => None,
+    }
+}
+
+fn chest_half_unblocked(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> bool {
+    let above = [pos[0], pos[1] + 1, pos[2]];
+    if level.is_redstone_conductor(host, above) != Some(false) {
+        return false;
+    }
+    let min = above.map(f64::from);
+    let max = min.map(|v| v + 1.0);
+    let Some(entities) = level.entities_in(host, min, max) else {
+        return false;
+    };
+    for entity in entities {
+        let Some(kind) = entity.kind(host) else {
             return false;
         };
-        for entity in entities {
-            let Some(kind) = entity.kind(host) else {
-                return false;
-            };
-            if kind.id(host) == "minecraft:cat" {
-                return false;
-            }
+        if kind.id(host) == "minecraft:cat" {
+            return false;
         }
     }
     true
+}
+
+fn container_unblocked(host: &dyn ServerHost, level: LevelRef, container: [i32; 3]) -> bool {
+    if !is_chest_at(host, level, container) {
+        return true;
+    }
+    if !chest_half_unblocked(host, level, container) {
+        return false;
+    }
+    let Some(kind) = level.block_property(host, container, "type") else {
+        return false;
+    };
+    if kind == "single" {
+        return true;
+    }
+    let Some(facing) = level.block_property(host, container, "facing") else {
+        return false;
+    };
+    let Some(step) = chest_partner_step(&kind, &facing) else {
+        return false;
+    };
+    let other = std::array::from_fn(|i| container[i] + step[i]);
+    let Some(own) = level.block_state(host, container) else {
+        return false;
+    };
+    let Some(partner) = level.block_state(host, other) else {
+        return false;
+    };
+    let opposite = if kind == "left" { "right" } else { "left" };
+    // Only a matching second half is combined by the game's menu provider.
+    if own.block().id(host) != partner.block().id(host)
+        || level.block_property(host, other, "type").as_deref() != Some(opposite)
+        || level.block_property(host, other, "facing").as_deref() != Some(&facing)
+    {
+        return true;
+    }
+    chest_half_unblocked(host, level, other)
 }
 
 /// Whether the player may use the block at `pos` clicked on `face`: the
@@ -475,6 +517,14 @@ mod frame_tests {
             assert_eq!(marker, base);
             assert_eq!(support, std::array::from_fn(|i| base[i] + expected[i]));
         }
+    }
+    #[test]
+    fn double_chest_partner_follows_facing_and_half() {
+        assert_eq!(chest_partner_step("left", "north"), Some([1, 0, 0]));
+        assert_eq!(chest_partner_step("right", "north"), Some([-1, 0, 0]));
+        assert_eq!(chest_partner_step("left", "east"), Some([0, 0, 1]));
+        assert_eq!(chest_partner_step("single", "north"), None);
+        assert_eq!(chest_partner_step("left", "up"), None);
     }
     #[test]
     fn malformed_centers_are_refused() {
