@@ -14,13 +14,11 @@
 //! world border, and a chest with a redstone conductor above it stays shut.
 //! The checks below do not cover every vanilla container restriction.
 //!
-//! Item frames are deliberately not redirected: the entity hook carries no
-//! player handle and the mod API exposes no way to resolve the clicking
-//! player's eye position on that path, so the destination ray the container
-//! requires cannot be built. Frame clicks keep vanilla behavior.
+//! Item frames and glow item frames are redirected only when Sunrise exposes
+//! the acting player's server context. Otherwise clicks retain vanilla behavior.
 use mod_api::{
-    self, BlockFace, ClipBlock, ClipFluid, Flow, GameMode, Hand, HostSide, Hooks, InteractionResult,
-    LevelRef, PlayerRef, RightClickBlockEvent, ServerHost, TriState,
+    self, BlockFace, ClipBlock, ClipFluid, EntityInteractEvent, Flow, GameMode, Hand, Hooks,
+    HostSide, InteractionResult, LevelRef, PlayerRef, RightClickBlockEvent, ServerHost, TriState,
 };
 
 /// Ray length for the validation rays: past any legitimate interaction, so
@@ -42,6 +40,82 @@ struct Mod;
 
 #[mod_api::sunrise_mod]
 impl Hooks for Mod {
+    fn entity_interact(
+        &self,
+        host: HostSide<'_>,
+        event: &mut EntityInteractEvent<'_>,
+    ) -> Option<InteractionResult> {
+        let HostSide::Server(host) = host else {
+            return None;
+        };
+        if event.hand != Hand::Main
+            || !matches!(
+                event.kind,
+                "minecraft:item_frame" | "minecraft:glow_item_frame"
+            )
+        {
+            return None;
+        }
+        let player = host.players().acting_player()?;
+        if !player_clear(host, player) {
+            return None;
+        }
+        let level = player.level(host)?;
+        let frame = host.entity(u32::try_from(event.entity).ok()?)?;
+        let eye = player.entity().eye_position(host)?;
+        let direction = player.entity().view_vector(host)?;
+        let reach = reach_for(player.game_mode(host));
+        let end = std::array::from_fn(|i| eye[i] + direction[i] * reach);
+        let hit = level
+            .ray_trace_entities(host, eye, end, 0.0, Some(player.entity()))?
+            .into_iter()
+            .next()?;
+        if hit.entity != frame {
+            return None;
+        }
+        let block_hit = level.clip(host, eye, hit.location, ClipBlock::Outline, ClipFluid::None)?;
+        if !block_hit.miss || block_hit.world_border || !within_reach(eye, hit.location, reach) {
+            return None;
+        }
+        let frame_pos = frame.position(host)?;
+        let (marker, container, face) = frame_support(frame_pos)?;
+        if !is_container_at(host, level, container) {
+            return None;
+        }
+        let border = level.world_border(host)?;
+        let [x, _, z] = block_center(container);
+        if !(border[0] <= x && x <= border[2] && border[1] <= z && z <= border[3]) {
+            return None;
+        }
+        let hit = level.clip(
+            host,
+            hit.location,
+            block_center(container),
+            ClipBlock::Outline,
+            ClipFluid::None,
+        )?;
+        if hit.miss
+            || hit.world_border
+            || hit.block != container
+            || !within_reach(eye, hit.location, reach)
+        {
+            return None;
+        }
+        if !may_use(host, player, marker, face, event.stack)
+            || !may_use(host, player, container, hit.face, event.stack)
+        {
+            return None;
+        }
+        if !container_unblocked(host, level, container) {
+            return None;
+        }
+        let entity = host.block_entity(level, container)?;
+        if player.open_menu(host, entity) != Ok(true) {
+            return None;
+        }
+        Some(InteractionResult::Success)
+    }
+
     fn right_click_block(&self, host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {
         let HostSide::Server(host) = host else {
             // Let the click through to the server; only the server redirects.
@@ -221,6 +295,40 @@ fn destination_clear(
             return false;
         }
     }
+    if !container_unblocked(host, level, container) {
+        return false;
+    }
+    true
+}
+
+/// Derive the attachment block from the center of a vanilla item-frame box.
+fn frame_support(center: [f64; 3]) -> Option<([i32; 3], [i32; 3], BlockFace)> {
+    if center
+        .iter()
+        .any(|v| !v.is_finite() || *v < i32::MIN as f64 + 2.0 || *v > i32::MAX as f64 - 2.0)
+    {
+        return None;
+    }
+    let marker = center.map(|v| v.floor() as i32);
+    let frac = std::array::from_fn::<_, 3, _>(|i| center[i] - f64::from(marker[i]));
+    let mut normal = [0; 3];
+    for i in 0..3 {
+        if (frac[i] - 0.03125).abs() < 0.0001 {
+            normal[i] = 1;
+        } else if (frac[i] - 0.96875).abs() < 0.0001 {
+            normal[i] = -1;
+        } else if (frac[i] - 0.5).abs() > 0.0001 {
+            return None;
+        }
+    }
+    if normal.iter().filter(|&&v| v != 0).count() != 1 {
+        return None;
+    }
+    let container = std::array::from_fn(|i| marker[i] - normal[i]);
+    Some((marker, container, face_of(normal)?))
+}
+
+fn container_unblocked(host: &dyn ServerHost, level: LevelRef, container: [i32; 3]) -> bool {
     // The pinned SDK cannot read a cat's sitting pose. Refuse when any cat
     // overlaps the space above a chest so a sitting cat never gets bypassed.
     if is_chest_at(host, level, container) {
@@ -234,8 +342,12 @@ fn destination_clear(
             return false;
         };
         for entity in entities {
-            let Some(kind) = entity.kind(host) else { return false; };
-            if kind.id(host) == "minecraft:cat" { return false; }
+            let Some(kind) = entity.kind(host) else {
+                return false;
+            };
+            if kind.id(host) == "minecraft:cat" {
+                return false;
+            }
         }
     }
     true
@@ -343,5 +455,31 @@ fn within_reach(eye: [f64; 3], point: [f64; 3], reach: f64) -> bool {
         <= reach * reach
 }
 
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
 
-
+    #[test]
+    fn attachment_geometry_covers_every_face_and_negative_coordinates() {
+        for (offset, expected) in [
+            ([0.5, 0.03125, 0.5], [0, -1, 0]),
+            ([0.5, 0.96875, 0.5], [0, 1, 0]),
+            ([0.5, 0.5, 0.03125], [0, 0, -1]),
+            ([0.5, 0.5, 0.96875], [0, 0, 1]),
+            ([0.03125, 0.5, 0.5], [-1, 0, 0]),
+            ([0.96875, 0.5, 0.5], [1, 0, 0]),
+        ] {
+            let base = [-7, 64, 11];
+            let center = std::array::from_fn(|i| f64::from(base[i]) + offset[i]);
+            let (marker, support, _) = frame_support(center).unwrap();
+            assert_eq!(marker, base);
+            assert_eq!(support, std::array::from_fn(|i| base[i] + expected[i]));
+        }
+    }
+    #[test]
+    fn malformed_centers_are_refused() {
+        assert!(frame_support([0.5, 0.5, 0.5]).is_none());
+        assert!(frame_support([f64::NAN, 0.5, 0.03125]).is_none());
+        assert!(frame_support([0.03125, 0.03125, 0.5]).is_none());
+    }
+}
