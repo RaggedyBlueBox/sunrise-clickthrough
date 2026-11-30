@@ -1,0 +1,13 @@
+summary = "Open containers through attached signs and banners."
+description = """
+ClickThrough lets you open supported containers by using a wall sign, wall hanging sign, or wall banner attached to them. Hold your sneak key to interact with the sign or banner normally.
+
+Supports common containers including chests, barrels, shulker boxes, furnaces, hoppers, dispensers, droppers, brewing stands, and crafters. Survival and Creative players are supported. Item frames retain their normal behavior and cannot be clicked through in this version.
+
+A Sunrise port of the Horizon version by RaggedyBlueBox, based on ClickThrough by Giselbaer (Guntram Blohm).
+"""
+categories = ["utility"]
+
+[[screenshots]]
+path = "page/storage.png"
+caption = "A storage room; item frames retain their normal behavior in this version."
