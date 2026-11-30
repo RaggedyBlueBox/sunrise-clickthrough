@@ -12,7 +12,7 @@
 //! hit never counts as the destination hit), the player must be within
 //! vanilla reach and may use both blocks, the container must sit inside the
 //! world border, and a chest with a redstone conductor above it stays shut.
-//! Anything the mod cannot verify falls through to vanilla.
+//! The checks below do not cover every vanilla container restriction.
 //!
 //! Item frames are deliberately not redirected: the entity hook carries no
 //! player handle and the mod API exposes no way to resolve the clicking
@@ -139,7 +139,7 @@ fn is_container_at(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> boo
 /// player is within vanilla reach of the destination, may use both blocks
 /// (held stack or empty hand alike), the container sits inside the world
 /// border, and a chest with a redstone conductor above it stays shut.
-/// Anything the mod cannot verify falls through to vanilla.
+/// The checks below do not cover every vanilla container restriction.
 #[allow(clippy::too_many_arguments)]
 fn destination_clear(
     host: &mut dyn ServerHost,
@@ -222,9 +222,7 @@ fn destination_clear(
         }
     }
     // A chest with a redstone conductor above it stays shut. (A cat sitting
-    // on the chest cannot be seen through the mod API: no entity enumeration
-    // or sitting query exists, so that case falls through to vanilla, which
-    // also refuses it.)
+    // on the chest cannot be checked here, so vanilla cat blocking may be bypassed.)
     if is_chest_at(host, level, container)
         && level.is_redstone_conductor(host, [container[0], container[1] + 1, container[2]])
             == Some(true)
@@ -335,4 +333,6 @@ fn within_reach(eye: [f64; 3], point: [f64; 3], reach: f64) -> bool {
         .sum::<f64>()
         <= reach * reach
 }
+
+
 
