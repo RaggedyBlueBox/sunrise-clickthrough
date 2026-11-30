@@ -221,13 +221,22 @@ fn destination_clear(
             return false;
         }
     }
-    // A chest with a redstone conductor above it stays shut. (A cat sitting
-    // on the chest cannot be checked here, so vanilla cat blocking may be bypassed.)
-    if is_chest_at(host, level, container)
-        && level.is_redstone_conductor(host, [container[0], container[1] + 1, container[2]])
-            == Some(true)
-    {
-        return false;
+    // The pinned SDK cannot read a cat's sitting pose. Refuse when any cat
+    // overlaps the space above a chest so a sitting cat never gets bypassed.
+    if is_chest_at(host, level, container) {
+        let above = [container[0], container[1] + 1, container[2]];
+        if level.is_redstone_conductor(host, above) != Some(false) {
+            return false;
+        }
+        let min = above.map(f64::from);
+        let max = min.map(|v| v + 1.0);
+        let Some(entities) = level.entities_in(host, min, max) else {
+            return false;
+        };
+        for entity in entities {
+            let Some(kind) = entity.kind(host) else { return false; };
+            if kind.id(host) == "minecraft:cat" { return false; }
+        }
     }
     true
 }
