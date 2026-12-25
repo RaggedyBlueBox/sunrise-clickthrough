@@ -17,9 +17,11 @@
 //! Item frames and glow item frames are redirected only when Sunrise exposes
 //! the acting player's server context. Otherwise clicks retain vanilla behavior.
 use mod_api::{
-    self, BlockFace, ClipBlock, ClipFluid, EntityInteractEvent, Flow, GameMode, Hand, Hooks,
-    HostSide, InteractionResult, LevelRef, PlayerRef, RightClickBlockEvent, ServerHost, TriState,
+    self, BlockFace, ClipBlock, ClipFluid, ClipOutcome, CollisionContext, EntityInteractEvent,
+    Flow, GameMode, Hand, Hooks, HostSide, InteractionResult, LevelRef, PlayerRef,
+    RightClickBlockEvent, ServerHost, TriState,
 };
+use std::ops::ControlFlow;
 
 /// Ray length for the validation rays: past any legitimate interaction, so
 /// only the hit conditions can refuse.
@@ -62,19 +64,27 @@ impl Hooks for Mod {
         }
         let level = player.level(host)?;
         let frame = host.entity(u32::try_from(event.entity).ok()?)?;
-        let eye = player.entity().eye_position(host)?;
-        let direction = player.entity().view_vector(host)?;
+        let body = player.body(host)?.entity();
+        let eye = body.eye_position(host)?;
+        let direction = body.view_vector(host)?;
         let reach = reach_for(player.game_mode(host));
         let end = std::array::from_fn(|i| eye[i] + direction[i] * reach);
         let hit = level
-            .ray_trace_entities(host, eye, end, 0.0, Some(player.entity()))?
+            .ray_trace_entities(host, eye, end, 0.0, Some(body))?
             .into_iter()
             .next()?;
         if hit.entity != frame {
             return None;
         }
-        let block_hit = level.clip(host, eye, hit.location, ClipBlock::Outline, ClipFluid::None)?;
-        if !block_hit.miss || block_hit.world_border || !within_reach(eye, hit.location, reach) {
+        let block_ray = level.clip(
+            host,
+            eye,
+            hit.location,
+            ClipBlock::Outline,
+            ClipFluid::None,
+            CollisionContext::Empty,
+        );
+        if !matches!(block_ray, Ok(ClipOutcome::Miss)) || !within_reach(eye, hit.location, reach) {
             return None;
         }
         let frame_pos = frame.position(host)?;
@@ -87,18 +97,17 @@ impl Hooks for Mod {
         if !(border[0] <= x && x <= border[2] && border[1] <= z && z <= border[3]) {
             return None;
         }
-        let hit = level.clip(
+        let Ok(ClipOutcome::Hit(hit)) = level.clip(
             host,
             hit.location,
             block_center(container),
             ClipBlock::Outline,
             ClipFluid::None,
-        )?;
-        if hit.miss
-            || hit.world_border
-            || hit.block != container
-            || !within_reach(eye, hit.location, reach)
-        {
+            CollisionContext::Empty,
+        ) else {
+            return None;
+        };
+        if hit.block != container || !within_reach(eye, hit.location, reach) {
             return None;
         }
         if !may_use(host, player, marker, face, event.stack)
@@ -186,8 +195,8 @@ fn container_for_marker(
     level: LevelRef,
     marker: [i32; 3],
 ) -> Option<[i32; 3]> {
-    let name = level.block_state(host, marker)?.block().id(host);
-    if !is_marker(&name) {
+    let name = level.block_state(host, marker)?.block().id(host)?;
+    if !is_marker(name) {
         return None;
     }
     let facing = level.block_property(host, marker, "facing")?;
@@ -204,7 +213,7 @@ fn container_for_marker(
 fn is_container_at(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> bool {
     level
         .block_state(host, pos)
-        .is_some_and(|state| is_container(&state.block().id(host)))
+        .is_some_and(|state| state.block().id(host).is_some_and(is_container))
 }
 
 /// The full destination validation for a marker click: the marker is hit
@@ -237,20 +246,17 @@ fn destination_clear(
     };
     let reach = reach_for(player.game_mode(host));
     // The marker's outline is hit with nothing in between.
-    let Some(marker_hit) = level.clip(
+    let Ok(ClipOutcome::Hit(marker_hit)) = level.clip(
         host,
         eye,
         ray_toward(eye, hit_point),
         ClipBlock::Outline,
         ClipFluid::None,
+        CollisionContext::Empty,
     ) else {
         return false;
     };
-    if marker_hit.miss
-        || marker_hit.world_border
-        || marker_hit.block != marker
-        || !within_reach(eye, marker_hit.location, reach)
-    {
+    if marker_hit.block != marker || !within_reach(eye, marker_hit.location, reach) {
         return false;
     }
     // The container's outline is hit by a ray that starts just past the
@@ -261,20 +267,17 @@ fn destination_clear(
         block_center(marker)[1] + step[1] * 0.51,
         block_center(marker)[2] + step[2] * 0.51,
     ];
-    let Some(container_hit) = level.clip(
+    let Ok(ClipOutcome::Hit(container_hit)) = level.clip(
         host,
         past_marker,
         ray_toward(past_marker, block_center(container)),
         ClipBlock::Outline,
         ClipFluid::None,
+        CollisionContext::Empty,
     ) else {
         return false;
     };
-    if container_hit.miss
-        || container_hit.world_border
-        || container_hit.block != container
-        || !within_reach(eye, container_hit.location, reach)
-    {
+    if container_hit.block != container || !within_reach(eye, container_hit.location, reach) {
         return false;
     }
     // The normal block interaction checks, on both blocks, held stack or
@@ -344,18 +347,17 @@ fn chest_half_unblocked(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3]) -
     }
     let min = above.map(f64::from);
     let max = min.map(|v| v + 1.0);
-    let Some(entities) = level.entities_in(host, min, max) else {
-        return false;
-    };
-    for entity in entities {
-        let Some(kind) = entity.kind(host) else {
-            return false;
-        };
-        if kind.id(host) == "minecraft:cat" {
-            return false;
+    let mut blocked = false;
+    let visited = level.visit_entities_in(host, min, max, &mut |entity| match entity.kind(host) {
+        Some(kind) if kind.id(host).is_some_and(|id| id != "minecraft:cat") => {
+            ControlFlow::Continue(())
         }
-    }
-    true
+        _ => {
+            blocked = true;
+            ControlFlow::Break(())
+        }
+    });
+    visited.is_ok() && !blocked
 }
 
 fn container_unblocked(host: &dyn ServerHost, level: LevelRef, container: [i32; 3]) -> bool {
@@ -386,7 +388,8 @@ fn container_unblocked(host: &dyn ServerHost, level: LevelRef, container: [i32; 
     };
     let opposite = if kind == "left" { "right" } else { "left" };
     // Only a matching second half is combined by the game's menu provider.
-    if own.block().id(host) != partner.block().id(host)
+    if own.block().id(host).is_none()
+        || own.block().id(host) != partner.block().id(host)
         || level.block_property(host, other, "type").as_deref() != Some(opposite)
         || level.block_property(host, other, "facing").as_deref() != Some(&facing)
     {
@@ -440,8 +443,8 @@ fn is_container(name: &str) -> bool {
 fn is_chest_at(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> bool {
     level.block_state(host, pos).is_some_and(|state| {
         matches!(
-            state.block().id(host).as_str(),
-            "minecraft:chest" | "minecraft:trapped_chest"
+            state.block().id(host).as_deref(),
+            Some("minecraft:chest" | "minecraft:trapped_chest")
         )
     })
 }

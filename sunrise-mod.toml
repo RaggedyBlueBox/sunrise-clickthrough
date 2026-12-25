@@ -1,6 +1,6 @@
 id = "clickthrough"
 name = "ClickThrough"
-version = "0.1.0"
+version = "0.1.1"
 description = "Open containers through attached wall signs and banners."
 authors = ["RaggedyBlueBox"]
 license = "MIT"
@@ -9,6 +9,6 @@ side = "both"
 
 [native]
 game = "26.3"
-sunrise = "94256510f74e6843754e0a93fd9e4da7e45b1056"
+sunrise = "ada3964a12395b1e0c7072c469caabe96dab4e95"
 
 
